@@ -28,6 +28,7 @@
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
 #include <sound/info.h>
+#include <sound/jack.h>
 #include <soc/snd_event.h>
 #include <dsp/audio_prm.h>
 #include <soc/swr-common.h>
@@ -448,6 +449,30 @@ static int msm_wcn_init(struct snd_soc_pcm_runtime *rtd)
     return ret;
 }
 #endif
+
+#define ES8326_MCLK_FREQ 12288000
+
+static int msm_es8326_dai_link_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_dai *codec_dai = asoc_rtd_to_codec(rtd, 0);
+	int ret = 0;
+
+	if (!codec_dai) {
+		pr_err("%s: codec_dai is NULL\n", __func__);
+		return -EINVAL;
+	}
+
+	ret = snd_soc_dai_set_sysclk(codec_dai, 0, ES8326_MCLK_FREQ,
+				      SND_SOC_CLOCK_IN);
+	if (ret < 0) {
+		pr_err("%s: failed to set es8326 sysclk, ret=%d\n",
+			__func__, ret);
+		return ret;
+	}
+
+	msm_common_dai_link_init(rtd);
+	return ret;
+}
 
 static struct snd_info_entry *msm_snd_info_create_subdir(struct module *mod,
 				const char *name,
@@ -1547,6 +1572,51 @@ static const struct of_device_id sun_asoc_machine_of_match[]  = {
 	{},
 };
 
+static bool msm_es8326_present;
+static struct snd_soc_jack es8326_hs_jack;
+
+static int msm_snd_es8326_jack_init(struct snd_soc_card *card)
+{
+	struct snd_soc_pcm_runtime *rtd;
+	struct snd_soc_component *component = NULL;
+	struct snd_soc_dai_link_component *codec;
+	int ret;
+
+	for_each_card_rtds(card, rtd) {
+		if (!rtd->dai_link->num_codecs)
+			continue;
+		codec = &rtd->dai_link->codecs[0];
+		if (codec->of_node &&
+		    of_device_is_compatible(codec->of_node, "everest,es8326")) {
+			component = asoc_rtd_to_codec(rtd, 0)->component;
+			break;
+		}
+	}
+	if (!component) {
+		pr_err("%s: es8326_codec component not found\n", __func__);
+		return -EINVAL;
+	}
+
+	ret = snd_soc_card_jack_new(card, "Headset Jack",
+				     SND_JACK_HEADSET | SND_JACK_BTN_0 |
+				     SND_JACK_BTN_1 | SND_JACK_BTN_2 |
+				     SND_JACK_BTN_3,
+				     &es8326_hs_jack);
+	if (ret) {
+		dev_err(component->dev,
+			"%s: failed to create es8326 headset jack, err:%d\n",
+			__func__, ret);
+		return ret;
+	}
+
+	snd_jack_set_key(es8326_hs_jack.jack, SND_JACK_BTN_0, KEY_MEDIA);
+	snd_jack_set_key(es8326_hs_jack.jack, SND_JACK_BTN_1, KEY_VOLUMEUP);
+	snd_jack_set_key(es8326_hs_jack.jack, SND_JACK_BTN_2, KEY_VOLUMEDOWN);
+	snd_jack_set_key(es8326_hs_jack.jack, SND_JACK_BTN_3, KEY_VOICECOMMAND);
+
+	return snd_soc_component_set_jack(component, &es8326_hs_jack, NULL);
+}
+
 static int msm_snd_card_late_probe(struct snd_soc_card *card)
 {
 	struct snd_soc_component *component = NULL;
@@ -1561,7 +1631,8 @@ static int msm_snd_card_late_probe(struct snd_soc_card *card)
 		return -EINVAL;
 
 	if (pdata->wcd_disabled)
-		return 0;
+		return msm_es8326_present ?
+			msm_snd_es8326_jack_init(card) : 0;
 
 	rtd = snd_soc_get_pcm_runtime(card, &card->dai_link[0]);
 	if (!rtd) {
@@ -1612,6 +1683,18 @@ static int msm_snd_card_late_probe(struct snd_soc_card *card)
 err_hs_detect:
 	kfree(mbhc_calibration);
 	return ret;
+}
+
+static struct device_node *msm_find_available_node(const char *compat,
+						    struct device_node *from)
+{
+	struct device_node *np = from;
+
+	while ((np = of_find_compatible_node(np, NULL, compat)))
+		if (of_device_is_available(np))
+			return np;
+
+	return NULL;
 }
 
 /* Mirror the DAI naming done by the aw883xx driver */
@@ -1706,6 +1789,8 @@ static int msm_mi2s_setup_amps(struct device *dev, const char *prop,
 static int msm_mi2s_setup_ext_codecs(struct device *dev,
 				     struct snd_soc_dai_link *links, int num)
 {
+	struct snd_soc_dai_link_component *comps;
+	struct device_node *es8326;
 	int i, ret;
 
 	for (i = 0; i < ARRAY_SIZE(msm_mi2s_amp_map); i++) {
@@ -1714,6 +1799,28 @@ static int msm_mi2s_setup_ext_codecs(struct device *dev,
 					  links, num);
 		if (ret)
 			return ret;
+	}
+
+	es8326 = msm_find_available_node("everest,es8326", NULL);
+	msm_es8326_present = !!es8326;
+	if (es8326) {
+		comps = devm_kzalloc(dev, sizeof(*comps), GFP_KERNEL);
+		if (!comps) {
+			of_node_put(es8326);
+			return -ENOMEM;
+		}
+		comps->of_node = es8326;
+		comps->dai_name = "ES8326 HiFi";
+
+		for (i = 0; i < num; i++) {
+			if (strcmp(links[i].name, LPASS_BE_QUAT_MI2S_RX) &&
+			    strcmp(links[i].name, LPASS_BE_QUAT_MI2S_TX))
+				continue;
+			links[i].codecs = comps;
+			links[i].num_codecs = 1;
+			links[i].ignore_suspend = 0;
+			links[i].init = &msm_es8326_dai_link_init;
+		}
 	}
 
 	return 0;
