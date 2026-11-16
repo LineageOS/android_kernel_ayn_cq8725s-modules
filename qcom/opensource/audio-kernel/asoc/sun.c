@@ -13,6 +13,7 @@
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/input.h>
+#include <linux/i2c.h>
 #include <soc/qcom/socinfo.h>
 #include <linux/of_device.h>
 #include <linux/soc/qcom/fsa4480-i2c.h>
@@ -1613,6 +1614,90 @@ err_hs_detect:
 	return ret;
 }
 
+static struct device_node *msm_find_available_node(const char *compat,
+						    struct device_node *from)
+{
+	struct device_node *np = from;
+
+	while ((np = of_find_compatible_node(np, NULL, compat)))
+		if (of_device_is_available(np))
+			return np;
+
+	return NULL;
+}
+
+/* Mirror the DAI naming done by the aw883xx driver */
+static const char *msm_aw883xx_dai_name(struct device *dev,
+					struct device_node *np)
+{
+	struct i2c_client *client;
+	const char *name;
+	u32 val;
+
+	if (!of_property_read_u32(np, "rename-flag", &val) && val) {
+		if (of_property_read_u32(np, "sound-channel", &val))
+			val = 0;
+		return devm_kasprintf(dev, GFP_KERNEL, "aw883xx-aif-%u", val);
+	}
+
+	client = of_find_i2c_device_by_node(np);
+	if (!client)
+		return NULL;
+
+	name = devm_kasprintf(dev, GFP_KERNEL, "aw883xx-aif-%d-%x",
+			      client->adapter->nr, client->addr);
+	put_device(&client->dev);
+
+	return name;
+}
+
+/*
+ * Some boards hang external I2C codecs off the MI2S backends instead of
+ * the stub codec. Only reroute those backends when the codec is actually
+ * described (and enabled) in DT, so other boards keep the stock setup.
+ */
+static int msm_mi2s_setup_ext_codecs(struct device *dev,
+				     struct snd_soc_dai_link *links, int num)
+{
+	struct snd_soc_dai_link_component *comps;
+	struct device_node *np;
+	int i, j, num_aw = 0;
+
+	np = NULL;
+	while ((np = msm_find_available_node("awinic,aw883xx_smartpa", np)))
+		num_aw++;
+
+	if (num_aw) {
+		comps = devm_kcalloc(dev, num_aw, sizeof(*comps), GFP_KERNEL);
+		if (!comps)
+			return -ENOMEM;
+
+		np = NULL;
+		for (j = 0; j < num_aw; j++) {
+			np = msm_find_available_node("awinic,aw883xx_smartpa",
+						     np);
+			comps[j].of_node = of_node_get(np);
+			comps[j].dai_name = msm_aw883xx_dai_name(dev, np);
+			if (!comps[j].dai_name) {
+				dev_err(dev, "%s: no DAI name for %pOF\n",
+					__func__, np);
+				of_node_put(np);
+				return -ENODEV;
+			}
+		}
+		of_node_put(np);
+
+		for (i = 0; i < num; i++) {
+			if (strcmp(links[i].name, LPASS_BE_PRI_MI2S_RX))
+				continue;
+			links[i].codecs = comps;
+			links[i].num_codecs = num_aw;
+		}
+	}
+
+	return 0;
+}
+
 static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev, int wsa_max_devs)
 {
 	struct snd_soc_card *card = NULL;
@@ -1689,6 +1774,10 @@ static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev, int w
 			memcpy(msm_sun_dai_links + total_links,
 					msm_mi2s_dai_links,
 					sizeof(msm_mi2s_dai_links));
+			if (msm_mi2s_setup_ext_codecs(dev,
+					msm_sun_dai_links + total_links,
+					ARRAY_SIZE(msm_mi2s_dai_links)))
+				return NULL;
 			total_links += ARRAY_SIZE(msm_mi2s_dai_links);
 		}
 
