@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "35ec630b_fb41ebc8",
+        "filename": "/PATCHSET_LEVEL",
+        "patchSetId": 3
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 10067
+      },
+      "writtenOn": "2026-11-17T10:11:52Z",
+      "side": 1,
+      "message": "dropped llm annotation since it\u0027s just copy paste from stock with no generated code.",
+      "revId": "8c7ec6d8a0f5967d78042346ae3c9b399c37d501",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    }
+  ]
+}
