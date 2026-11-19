@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "a44e0450_1276c438",
+        "filename": "/PATCHSET_LEVEL",
+        "patchSetId": 1
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 10067
+      },
+      "writtenOn": "2026-11-19T16:54:45Z",
+      "side": 1,
+      "message": "`adb shell dumpsys vibrator_manager | grep -E \"capabilities \u003d|supportedPrimitives\"` looks better now",
+      "revId": "7413ced6182116c6b7085ae055080fd73f210b03",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    }
+  ]
+}
