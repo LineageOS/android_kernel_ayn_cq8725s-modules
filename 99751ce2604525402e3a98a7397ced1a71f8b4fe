@@ -34,6 +34,24 @@
       "parentUuid": "a7cc6197_5811542c",
       "revId": "99751ce2604525402e3a98a7397ced1a71f8b4fe",
       "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "c86e52f1_6d37cab0",
+        "filename": "/PATCHSET_LEVEL",
+        "patchSetId": 6
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 26067
+      },
+      "writtenOn": "2026-11-28T20:43:32Z",
+      "side": 1,
+      "message": "Works on Odin3 with patchset 9\n```\nodin3:/ # cat /proc/asound/pcm | grep RX-SEC\n00-16: MI2S-LPAIF-RX-SECONDARY multicodec-16 :  : playback 1\n```",
+      "parentUuid": "bc8b07e2_00efa8b1",
+      "revId": "99751ce2604525402e3a98a7397ced1a71f8b4fe",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
     }
   ]
 }
