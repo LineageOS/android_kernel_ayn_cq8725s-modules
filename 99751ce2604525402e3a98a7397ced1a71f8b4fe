@@ -16,6 +16,24 @@
       "message": "works for me, pending o3 test",
       "revId": "99751ce2604525402e3a98a7397ced1a71f8b4fe",
       "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    },
+    {
+      "unresolved": true,
+      "key": {
+        "uuid": "bc8b07e2_00efa8b1",
+        "filename": "/PATCHSET_LEVEL",
+        "patchSetId": 6
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 26067
+      },
+      "writtenOn": "2026-11-28T19:56:58Z",
+      "side": 1,
+      "message": "Odin3 uses Secondary MI2s as seen in https://github.com/LineageOS/android_device_ayn_cq8725s-common/blob/899c5efd09367bdee5b7f0f32484ecacb58c0816/configs/audio/resourcemanager_sun_qrd.xml#L731 , how do you want to handle this?",
+      "parentUuid": "a7cc6197_5811542c",
+      "revId": "99751ce2604525402e3a98a7397ced1a71f8b4fe",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
     }
   ]
 }
