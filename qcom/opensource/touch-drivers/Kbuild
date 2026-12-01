@@ -390,3 +390,25 @@ ifeq ($(CONFIG_AWINIC_HAPTIC_HV), y)
 
 	obj-$(CONFIG_MSM_TOUCH) += haptic.o
 endif
+
+ifeq ($(CONFIG_TOUCHSCREEN_HIMAX_CHIPSET), y)
+	hxchipset_ts-y := \
+		./hxchipset/himax_common.o \
+		./hxchipset/himax_debug.o \
+		./hxchipset/himax_firmware.o \
+		./hxchipset/himax_ic_HX83112.o \
+		./hxchipset/himax_ic_incell_core.o \
+		./hxchipset/himax_inspection.o \
+		./hxchipset/himax_platform.o
+
+	HIMAX_CFLAGS := \
+		-DCONFIG_TOUCHSCREEN_HIMAX_DEBUG \
+		-DCONFIG_TOUCHSCREEN_HIMAX_INSPECT \
+		-DCONFIG_TOUCHSCREEN_HIMAX_INCELL \
+		-DCONFIG_TOUCHSCREEN_HIMAX_IC_HX83112 \
+		-D__HIMAX_HX83112_MOD__
+
+$(foreach f,$(hxchipset_ts-y),$(eval CFLAGS_$(f) += $(HIMAX_CFLAGS)))
+
+	obj-$(CONFIG_MSM_TOUCH) += hxchipset_ts.o
+endif
