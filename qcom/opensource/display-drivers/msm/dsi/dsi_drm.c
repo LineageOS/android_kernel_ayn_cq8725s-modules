@@ -445,8 +445,12 @@ static bool _dsi_bridge_mode_validate_and_fixup(struct drm_bridge *bridge,
 			crtc_state->active_changed)
 		adj_mode->dsi_mode_flags &= ~DSI_MODE_FLAG_DMS;
 
-	/* No DMS/VRR when drm pipeline is changing */
-	if (!dsi_display_mode_match(&cur_dsi_mode, adj_mode,
+	/*
+	 * No DMS/VRR when drm pipeline is changing. An empty current mode
+	 * (e.g. first commit after continuous splash) is a full modeset.
+	 */
+	if (cur_dsi_mode.timing.h_active &&
+		!dsi_display_mode_match(&cur_dsi_mode, adj_mode,
 		DSI_MODE_MATCH_FULL_TIMINGS) &&
 		(!(adj_mode->dsi_mode_flags & DSI_MODE_FLAG_VRR)) &&
 		(!(adj_mode->dsi_mode_flags & DSI_MODE_FLAG_DYN_CLK)) &&
