@@ -8,6 +8,7 @@
 #define __SDE_RM_H__
 
 #include <linux/list.h>
+#include <linux/workqueue.h>
 
 #include "msm_kms.h"
 #include "sde_hw_top.h"
@@ -197,6 +198,13 @@ struct sde_rm {
 	const struct sde_rm_topology_def *topology_tbl;
 	struct msm_resource_caps_info avail_res;
 	enum msm_disp_op disp_op;
+	u32 lend_prefs;
+	u32 reclaim_prefs;
+	u32 borrow_prefs;
+	struct delayed_work lend_work;
+	struct work_struct lend_notify_work;
+	void (*lend_cb)(void *data);
+	void *lend_cb_data;
 };
 
 /**
@@ -432,6 +440,16 @@ bool sde_rm_topology_is_group(struct sde_rm *rm,
 void sde_rm_get_resource_info(struct sde_rm *rm,
 		struct drm_encoder *drm_enc,
 		struct msm_resource_caps_info *avail_res);
+
+/**
+ * sde_rm_register_lend_cb - register a callback for changes in LMs lent by
+ *	idle built-in displays, called from a workqueue
+ * @rm: sde rm object
+ * @cb: callback
+ * @data: callback data
+ */
+void sde_rm_register_lend_cb(struct sde_rm *rm, void (*cb)(void *data),
+		void *data);
 
 /**
  * sde_rm_ext_blk_create_reserve - Create external HW blocks

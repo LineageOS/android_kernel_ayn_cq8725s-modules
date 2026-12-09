@@ -2096,6 +2096,21 @@ static int sde_get_builtin_disp_count(struct drm_device *dev)
 	return 0;
 }
 
+/* LMs lent by idle built-in displays changed, re-probe DP modes */
+static void _sde_kms_rm_lend_cb(void *data)
+{
+	struct sde_kms *sde_kms = data;
+	struct dp_drv *display;
+	int i;
+
+	for (i = 0; i < sde_kms->dp_display_count; i++) {
+		display = sde_kms->dp_displays[i];
+		if (display && display->client &&
+				display->client->drm_ops.reprobe)
+			display->client->drm_ops.reprobe(display->client);
+	}
+}
+
 /**
  * _sde_kms_get_displays - query for underlying display handles and cache them
  * @sde_kms:    Pointer to sde kms structure
@@ -2254,6 +2269,12 @@ static void _sde_kms_release_displays(struct sde_kms *sde_kms)
 	if (!sde_kms) {
 		SDE_ERROR("invalid sde kms\n");
 		return;
+	}
+
+	if (sde_kms->rm_init) {
+		sde_rm_register_lend_cb(&sde_kms->rm, NULL, NULL);
+		cancel_delayed_work_sync(&sde_kms->rm.lend_work);
+		cancel_work_sync(&sde_kms->rm.lend_notify_work);
 	}
 
 	kfree(sde_kms->wb_displays);
@@ -3041,6 +3062,10 @@ static int _sde_kms_drm_obj_init(struct sde_kms *sde_kms)
 	 */
 	if (!_sde_kms_get_displays(sde_kms))
 		(void)_sde_kms_setup_displays(dev, priv, sde_kms);
+
+	if (sde_kms->rm_init)
+		sde_rm_register_lend_cb(&sde_kms->rm, _sde_kms_rm_lend_cb,
+				sde_kms);
 
 	for (i = 0; i < catalog->mixer_count; i++)
 		if (catalog->mixer[i].dummy_mixer)

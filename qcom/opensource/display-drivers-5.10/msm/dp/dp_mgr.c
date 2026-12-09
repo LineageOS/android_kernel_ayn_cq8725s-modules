@@ -34,6 +34,7 @@
 #include "dp_debug.h"
 #include "dp_pll.h"
 #include "sde_dbg.h"
+#include "shd_drm.h"
 
 #define DRM_DP_IPC_NUM_PAGES 10
 #define DP_MST_DEBUG(fmt, ...) DP_DEBUG(fmt, ##__VA_ARGS__)
@@ -207,6 +208,7 @@ struct dp_mgr_priv {
 	struct work_struct connect_work;
 	struct work_struct attention_work;
 	struct work_struct disconnect_work;
+	struct work_struct reprobe_work;
 	struct mutex session_lock;
 	struct mutex accounting_lock;
 	bool hdcp_delayed_off;
@@ -216,6 +218,8 @@ struct dp_mgr_priv {
 
 	u32 tot_dsc_blks_in_use;
 	u32 tot_lm_blks_in_use;
+	u32 probe_lm_needed;
+	int probe_lm_avail;
 
 	bool process_hpd_connect;
 	struct dev_pm_qos_request pm_qos_req[NR_CPUS];
@@ -779,6 +783,7 @@ static int dp_mgr_pre_hw_release(void *data)
 	cancel_work_sync(&mgr->connect_work);
 	cancel_work_sync(&mgr->attention_work);
 	cancel_work_sync(&mgr->disconnect_work);
+	cancel_work_sync(&mgr->reprobe_work);
 	flush_workqueue(mgr->wq);
 
 	dp_mgr_pause_audio(mgr, true);
@@ -1335,6 +1340,10 @@ static int dp_mgr_process_hpd_high(struct dp_mgr_priv *mgr)
 
 	dp_mgr_state_add(DP_STATE_CONNECTED);
 
+	mutex_lock(&mgr->accounting_lock);
+	mgr->probe_lm_needed = 0;
+	mutex_unlock(&mgr->accounting_lock);
+
 	mgr->client.max_pclk_khz = min(mgr->parser->max_pclk_khz,
 					mgr->debug->max_pclk_khz);
 
@@ -1751,6 +1760,7 @@ static void dp_mgr_disconnect_sync(struct dp_mgr_priv *mgr)
 	cancel_work_sync(&mgr->connect_work);
 	cancel_work_sync(&mgr->attention_work);
 	cancel_work_sync(&mgr->disconnect_work);
+	cancel_work_sync(&mgr->reprobe_work);
 	flush_workqueue(mgr->wq);
 
 	/*
@@ -2047,6 +2057,66 @@ static void dp_mgr_connect_work(struct work_struct *work)
 
 	if (!rc && mgr->panel->video_test)
 		mgr->link->send_test_response(mgr->link);
+}
+
+/*
+ * The LMs available to DP changed, e.g. a built-in display was turned off
+ * and lent its LMs. Simulate a replug so that user space re-reads the modes,
+ * which are validated against the available LMs.
+ */
+static int dp_mgr_get_available_dp_resources(struct dp_client *client,
+		const struct msm_resource_caps_info *avail_res,
+		struct msm_resource_caps_info *max_dp_avail_res);
+
+/* check if the LMs available to DP changed for any of the sink's modes */
+static bool dp_mgr_lm_limit_changed(struct dp_mgr_priv *mgr)
+{
+	struct msm_resource_caps_info res = {0}, dp_res = {0};
+	int avail, old_avail, needed;
+
+	sde_connector_get_avail_res_info_shd(mgr->client.base_connector, &res);
+	if (dp_mgr_get_available_dp_resources(&mgr->client, &res, &dp_res))
+		return false;
+
+	mutex_lock(&mgr->accounting_lock);
+	avail = dp_res.num_lm + dp_res.num_lm_in_use -
+			mgr->tot_lm_blks_in_use + mgr->panel->max_lm;
+	old_avail = mgr->probe_lm_avail;
+	needed = mgr->probe_lm_needed;
+	mutex_unlock(&mgr->accounting_lock);
+
+	DP_DEBUG("available lm %d -> %d, needed %d\n", old_avail, avail,
+			needed);
+
+	return min(avail, needed) != min(old_avail, needed);
+}
+
+static void dp_mgr_reprobe_work(struct work_struct *work)
+{
+	struct dp_mgr_priv *mgr = container_of(work,
+			struct dp_mgr_priv, reprobe_work);
+
+	if (!mgr->hpd->hpd_high || mgr->mst.mst_active ||
+			!dp_mgr_state_is(DP_STATE_CONNECTED) ||
+			dp_mgr_state_is(DP_STATE_TUI_ACTIVE) ||
+			dp_mgr_state_is(DP_STATE_ABORTED) ||
+			!dp_mgr_lm_limit_changed(mgr))
+		return;
+
+	DP_INFO("available LMs changed, re-probing sink\n");
+	dp_mgr_handle_disconnect(mgr, false);
+	dp_mgr_connect_work(&mgr->connect_work);
+}
+
+static void dp_mgr_reprobe(struct dp_client *client)
+{
+	struct dp_mgr_priv *mgr = container_of(client, struct dp_mgr_priv,
+			client);
+
+	if (client->is_edp || !mgr->wq)
+		return;
+
+	queue_work(mgr->wq, &mgr->reprobe_work);
 }
 
 static void dp_mgr_disconnect_work(struct work_struct *work)
@@ -3261,6 +3331,10 @@ static int dp_mgr_validate_topology(struct dp_mgr_priv *mgr,
 	avail_lm = avail_res->num_lm + avail_res->num_lm_in_use - mgr->tot_lm_blks_in_use
 			+ panel->max_lm;
 
+	/* remember what the modes were validated against, see reprobe */
+	mgr->probe_lm_needed = max(mgr->probe_lm_needed, num_lm);
+	mgr->probe_lm_avail = avail_lm;
+
 	if (num_lm > avail_lm) {
 		DP_DEBUG("mode %sx%d is invalid, not enough lm req:%d avail:%d\n",
 				mode->name, fps, num_lm, avail_lm);
@@ -3570,6 +3644,7 @@ static int dp_mgr_create_workqueue(struct dp_mgr_priv *mgr)
 	INIT_WORK(&mgr->connect_work, dp_mgr_connect_work);
 	INIT_WORK(&mgr->attention_work, dp_mgr_attention_work);
 	INIT_WORK(&mgr->disconnect_work, dp_mgr_disconnect_work);
+	INIT_WORK(&mgr->reprobe_work, dp_mgr_reprobe_work);
 
 	return 0;
 }
@@ -4268,6 +4343,7 @@ struct dp_client *dp_mgr_init(struct platform_device *pdev,
 	drm_ops->edp_detect = dp_mgr_edp_detect;
 	drm_ops->cont_splash_config = dp_mgr_cont_splash_config;
 	drm_ops->cont_splash_disable = dp_mgr_cont_splash_res_disable;
+	drm_ops->reprobe = dp_mgr_reprobe;
 
 	// MST OPS
 	mst_ops->mst_install   = dp_mgr_mst_install;
