@@ -191,6 +191,7 @@ struct dp_client {
 		int (*cont_splash_config)(struct dp_client *client);
 		int (*cont_splash_disable)(struct dp_client *client);
 		bool (*hpd_detect)(struct dp_client *client, int panel_id);
+		void (*reprobe)(struct dp_client *client);
 	} drm_ops;
 
 	struct dp_client_mst_ops {
