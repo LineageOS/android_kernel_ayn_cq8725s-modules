@@ -7473,6 +7473,67 @@ int sde_kms_handle_recovery(struct drm_encoder *encoder)
 	return sde_encoder_wait_for_event(encoder, MSM_ENC_ACTIVE_REGION);
 }
 
+int sde_kms_request_secondary_off(struct drm_device *dev, bool off,
+		u32 wait_ms, u32 num_lm)
+{
+	struct msm_drm_private *priv;
+	struct sde_kms *sde_kms;
+	struct dsi_display *display;
+	char *envp[2] = {NULL, NULL};
+	unsigned long timeout;
+	bool found = false;
+	int i, ret;
+
+	if (!dev || !dev->dev_private || !dev->primary)
+		return -EINVAL;
+
+	priv = dev->dev_private;
+	if (!priv->kms)
+		return -EINVAL;
+
+	sde_kms = to_sde_kms(priv->kms);
+
+	for (i = 0; i < sde_kms->dsi_display_count; i++) {
+		display = sde_kms->dsi_displays[i];
+		if (display && display->display_type &&
+				!strcmp(display->display_type, "secondary")) {
+			found = true;
+			break;
+		}
+	}
+
+	if (!found)
+		return 0;
+
+	if (off && !sde_rm_dp_secondary_off_enabled()) {
+		SDE_DEBUG("secondary off on DP connect is disabled\n");
+		return 0;
+	}
+
+	sde_rm_set_sec_lending(off);
+
+	envp[0] = off ? "DP_SECONDARY_OFF=1" : "DP_SECONDARY_OFF=0";
+	ret = kobject_uevent_env(&dev->primary->kdev->kobj, KOBJ_CHANGE, envp);
+	SDE_DEBUG("requested secondary %s, ret %d\n", off ? "off" : "on", ret);
+	SDE_EVT32(off, wait_ms, ret);
+
+	if (!off || !wait_ms)
+		return 0;
+
+	timeout = jiffies + msecs_to_jiffies(wait_ms);
+	while (!sde_rm_is_secondary_released(&sde_kms->rm, num_lm)) {
+		if (time_after(jiffies, timeout)) {
+			SDE_DEBUG("timed out after %u ms waiting for secondary release\n",
+					wait_ms);
+			return -ETIMEDOUT;
+		}
+		msleep(20);
+	}
+
+	SDE_DEBUG("secondary released\n");
+	return 0;
+}
+
 void sde_kms_add_data_to_minidump_va(struct sde_kms *sde_kms)
 {
 	struct msm_drm_private *priv;

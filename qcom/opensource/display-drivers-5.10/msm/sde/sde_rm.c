@@ -209,6 +209,51 @@ enum sde_rm_dbg_rsvp_stage {
 	SDE_RM_STAGE_FINAL
 };
 
+static bool dp_secondary_off_enable;
+module_param_named(dp_disable_secondary, dp_secondary_off_enable, bool, 0644);
+MODULE_PARM_DESC(dp_disable_secondary,
+		"turn off secondary builtin on DP connect and lend its LMs to DP");
+
+static bool dp_sec_lending;
+
+bool sde_rm_dp_secondary_off_enabled(void)
+{
+	return READ_ONCE(dp_secondary_off_enable);
+}
+
+void sde_rm_set_sec_lending(bool lending)
+{
+	WRITE_ONCE(dp_sec_lending, lending);
+}
+
+/*
+ * Secondary preferred LMs can be lent out when lending is active and none
+ * of them is reserved by an encoder other than @enc_id. Call with rm_lock.
+ */
+static bool _sde_rm_sec_lms_lendable(struct sde_rm *rm, u32 enc_id)
+{
+	struct sde_rm_hw_blk *blk;
+	const struct sde_lm_cfg *lm_cfg;
+	bool found = false;
+
+	if (!READ_ONCE(dp_sec_lending))
+		return false;
+
+	list_for_each_entry(blk, &rm->hw_blks[SDE_HW_BLK_LM], list) {
+		lm_cfg = to_sde_hw_mixer(blk->hw)->cap;
+		if (!(lm_cfg->features & BIT(SDE_DISP_SECONDARY_PREF)))
+			continue;
+
+		if ((blk->rsvp && blk->rsvp->enc_id != enc_id) ||
+				(blk->rsvp_nxt && blk->rsvp_nxt->enc_id != enc_id))
+			return false;
+
+		found = true;
+	}
+
+	return found;
+}
+
 static void _sde_rm_inc_resource_info_lm(struct sde_rm *rm,
 	struct msm_resource_caps_info *avail_res,
 	struct sde_rm_hw_blk *blk)
@@ -340,10 +385,12 @@ void sde_rm_get_resource_info(struct sde_rm *rm,
 	struct sde_rm_hw_blk *blk;
 	enum sde_hw_blk_type type;
 	const struct sde_lm_cfg *lm_cfg;
-	bool is_built_in, is_pref;
+	bool is_built_in, is_pref, sec_lendable;
 	u32 lm_pref = (BIT(SDE_DISP_PRIMARY_PREF) | BIT(SDE_DISP_SECONDARY_PREF));
 
 	mutex_lock(&rm->rm_lock);
+
+	sec_lendable = _sde_rm_sec_lms_lendable(rm, drm_enc ? drm_enc->base.id : 0);
 
 	/* Get all currently available resources */
 	memcpy(avail_res, &rm->avail_res,
@@ -375,6 +422,11 @@ void sde_rm_get_resource_info(struct sde_rm *rm,
 				lm_cfg = to_sde_hw_mixer(blk->hw)->cap;
 				is_pref = lm_cfg->features & lm_pref;
 
+				/* secondary LMs lent out to non built-in displays */
+				if (sec_lendable &&
+				    !(lm_cfg->features & BIT(SDE_DISP_PRIMARY_PREF)))
+					is_pref = false;
+
 				if (!blk->rsvp && !blk->rsvp_nxt && !is_built_in && is_pref)
 					_sde_rm_dec_resource_info(rm, avail_res, blk);
 			}
@@ -382,6 +434,46 @@ void sde_rm_get_resource_info(struct sde_rm *rm,
 	}
 
 	mutex_unlock(&rm->rm_lock);
+}
+
+bool sde_rm_is_secondary_released(struct sde_rm *rm, u32 num_lm)
+{
+	struct msm_resource_caps_info avail_res = {0};
+	struct sde_rm_hw_blk *blk;
+	const struct sde_lm_cfg *lm_cfg;
+	bool found = false;
+
+	if (!rm)
+		return false;
+
+	mutex_lock(&rm->rm_lock);
+	if (!READ_ONCE(dp_sec_lending)) {
+		mutex_unlock(&rm->rm_lock);
+		return false;
+	}
+
+	list_for_each_entry(blk, &rm->hw_blks[SDE_HW_BLK_LM], list) {
+		lm_cfg = to_sde_hw_mixer(blk->hw)->cap;
+		if (!(lm_cfg->features & BIT(SDE_DISP_SECONDARY_PREF)))
+			continue;
+
+		if ((blk->rsvp && blk->rsvp->enc_id) ||
+				(blk->rsvp_nxt && blk->rsvp_nxt->enc_id)) {
+			mutex_unlock(&rm->rm_lock);
+			return false;
+		}
+
+		found = true;
+	}
+	mutex_unlock(&rm->rm_lock);
+
+	if (!found)
+		return false;
+
+	sde_rm_get_resource_info(rm, NULL, &avail_res);
+	SDE_DEBUG("available lms %u, required %u\n", avail_res.num_lm, num_lm);
+
+	return avail_res.num_lm >= num_lm;
 }
 
 static void _sde_rm_print_rsvps(
@@ -1334,6 +1426,11 @@ static bool _sde_rm_check_lm_and_get_connected_blks(
 				 SDE_CONNECTOR_SECONDARY) ? true : false;
 	cac_lb_pref = test_bit(SDE_MIXER_CAC_LB, &lm_cfg->features);
 	cac_primary_pref = test_bit(SDE_MIXER_CAC_PRIMARY, &lm_cfg->features);
+
+	/* secondary display is off, let other displays use its LMs */
+	if (lm_secondary_pref && !is_conn_secondary &&
+			_sde_rm_sec_lms_lendable(rm, rsvp->enc_id))
+		lm_secondary_pref = 0;
 
 	SDE_DEBUG("check lm %d: dspp %d ds %d pp %d features %ld disp type %d\n",
 		 lm_cfg->id, lm_cfg->dspp, lm_cfg->ds, lm_cfg->pingpong,

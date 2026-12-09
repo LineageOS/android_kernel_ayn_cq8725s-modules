@@ -938,6 +938,18 @@ void sde_kms_timeline_status(struct drm_device *dev);
 int sde_kms_handle_recovery(struct drm_encoder *encoder);
 
 /**
+ * sde_kms_request_secondary_off - ask user space to turn the secondary
+ *	builtin display off or on so its LMs can be lent to DP
+ * @dev: pointer to drm device
+ * @off: true to request secondary off, false to request it back on
+ * @wait_ms: time to wait for the secondary LMs to be released, 0 to skip
+ * @num_lm: number of LMs required by DP
+ * return: 0 on success; error code otherwise
+ */
+int sde_kms_request_secondary_off(struct drm_device *dev, bool off,
+		u32 wait_ms, u32 num_lm);
+
+/**
  * sde_kms_cpu_vote_for_irq() - API to keep pm_qos latency vote on cpu
  * where mdss_irq is scheduled
  * @sde_kms: pointer to sde_kms structure

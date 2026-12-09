@@ -434,6 +434,28 @@ void sde_rm_get_resource_info(struct sde_rm *rm,
 		struct msm_resource_caps_info *avail_res);
 
 /**
+ * sde_rm_dp_secondary_off_enabled - check if secondary builtin display
+ *	should be turned off on DP connect
+ * @Return: true if enabled
+ */
+bool sde_rm_dp_secondary_off_enabled(void);
+
+/**
+ * sde_rm_set_sec_lending - allow lending secondary preferred LMs
+ * @lending: true to allow lending
+ */
+void sde_rm_set_sec_lending(bool lending);
+
+/**
+ * sde_rm_is_secondary_released - check if secondary preferred LMs are
+ *	released and enough LMs are available for non built-in displays
+ * @rm: sde rm object
+ * @num_lm: number of LMs required
+ * @Return: true if released
+ */
+bool sde_rm_is_secondary_released(struct sde_rm *rm, u32 num_lm);
+
+/**
  * sde_rm_ext_blk_create_reserve - Create external HW blocks
  *	in resource manager and reserve for specific encoder.
  * @rm: SDE Resource Manager handle

@@ -177,6 +177,7 @@ struct dp_mgr_priv {
 	enum dp_mgr_states state;
 	struct platform_device *pdev;
 	bool aux_switch_ready;
+	bool sec_off_requested;
 	struct dp_aux_bridge *aux_bridge;
 	struct dentry *root;
 	struct completion notification_comp;
@@ -225,6 +226,11 @@ struct dp_mgr_priv {
 
 	struct dp_intf_info intf_info;
 };
+
+static uint dp_secondary_off_wait_ms = 3000;
+module_param(dp_secondary_off_wait_ms, uint, 0644);
+MODULE_PARM_DESC(dp_secondary_off_wait_ms,
+		"time to wait for secondary builtin to turn off/on around DP");
 
 static const struct dp_mgr_type_info dp_info = {
 	.display_type = DRM_MODE_CONNECTOR_DisplayPort,
@@ -957,6 +963,8 @@ static int dp_mgr_send_hpd_notification(struct dp_mgr_priv *mgr, bool skip_wait)
 {
 	int ret = 0;
 	bool hpd = !!dp_mgr_state_is(DP_STATE_CONNECTED);
+	bool use_sec_off = !mgr->client.is_edp && mgr->priv && mgr->priv->dev;
+	unsigned long timeout;
 
 	SDE_EVT32_EXTERNAL(SDE_EVTLOG_FUNC_ENTRY, mgr->state, hpd);
 
@@ -978,6 +986,12 @@ static int dp_mgr_send_hpd_notification(struct dp_mgr_priv *mgr, bool skip_wait)
 	}
 
 	mgr->aux->state |= DP_STATE_NOTIFICATION_SENT;
+
+	if (hpd && use_sec_off) {
+		mgr->sec_off_requested = sde_rm_dp_secondary_off_enabled();
+		sde_kms_request_secondary_off(mgr->priv->dev, true,
+				dp_secondary_off_wait_ms, 2);
+	}
 
 	reinit_completion(&mgr->notification_comp);
 
@@ -1009,19 +1023,19 @@ static int dp_mgr_send_hpd_notification(struct dp_mgr_priv *mgr, bool skip_wait)
 	 */
 	if (dp_mgr_state_is(DP_STATE_TUI_ACTIVE)) {
 		dp_mgr_state_log("[TUI is active, skipping wait]");
-		goto skip_wait;
+		goto sec_restore;
 	}
 
 	if (skip_wait || (hpd && mgr->mst.mst_active))
-		goto skip_wait;
+		goto sec_restore;
 
 	if (!mgr->mst.mst_active &&
 			(!!dp_mgr_state_is(DP_STATE_ENABLED) == hpd))
-		goto skip_wait;
+		goto sec_restore;
 
 	// wait 4 seconds
 	if (wait_for_completion_timeout(&mgr->notification_comp, HZ * 4))
-		goto skip_wait;
+		goto sec_restore;
 
 	//resend notification
 	if (mgr->mst.mst_active)
@@ -1033,6 +1047,19 @@ static int dp_mgr_send_hpd_notification(struct dp_mgr_priv *mgr, bool skip_wait)
 	if (!wait_for_completion_timeout(&mgr->notification_comp, HZ * 2)) {
 		DP_WARN("%s timeout\n", hpd ? "connect" : "disconnect");
 		ret = -EINVAL;
+	}
+
+sec_restore:
+	if (use_sec_off && !hpd) {
+		/* give DP a chance to release its LMs before secondary comes back */
+		timeout = jiffies + msecs_to_jiffies(dp_secondary_off_wait_ms);
+		while (mgr->sec_off_requested &&
+				dp_mgr_state_is(DP_STATE_ENABLED) &&
+				time_before(jiffies, timeout))
+			msleep(20);
+
+		mgr->sec_off_requested = false;
+		sde_kms_request_secondary_off(mgr->priv->dev, false, 0, 0);
 	}
 
 skip_wait:
