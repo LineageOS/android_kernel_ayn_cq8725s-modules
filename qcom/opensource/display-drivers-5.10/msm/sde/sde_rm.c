@@ -209,6 +209,178 @@ enum sde_rm_dbg_rsvp_stage {
 	SDE_RM_STAGE_FINAL
 };
 
+/* time the built-in display layout has to be stable before lending its LMs */
+#define RM_LEND_DELAY_MS 2000
+
+static const u32 rm_lend_prefs[] = {
+	SDE_DISP_PRIMARY_PREF,
+	SDE_DISP_SECONDARY_PREF,
+};
+
+static bool _sde_rm_enc_is_built_in(struct sde_rm *rm, u32 enc_id)
+{
+	struct drm_encoder *enc;
+
+	enc = drm_encoder_find(rm->dev, NULL, enc_id);
+
+	return enc && sde_encoder_is_built_in_display(enc);
+}
+
+/*
+ * Return the display preferences of LMs held by built-in displays (@owned)
+ * and by other displays (@borrowed), and all preferences in use (@exist).
+ * Call with rm_lock held.
+ */
+static void _sde_rm_get_pref_state(struct sde_rm *rm, u32 *exist,
+		u32 *owned, u32 *borrowed)
+{
+	struct sde_rm_hw_blk *blk;
+	struct sde_rm_rsvp *rsvps[2];
+	const struct sde_lm_cfg *lm_cfg;
+	u32 pref;
+	int i, j;
+
+	*exist = *owned = *borrowed = 0;
+
+	list_for_each_entry(blk, &rm->hw_blks[SDE_HW_BLK_LM], list) {
+		lm_cfg = to_sde_hw_mixer(blk->hw)->cap;
+		rsvps[0] = blk->rsvp;
+		rsvps[1] = blk->rsvp_nxt;
+
+		for (i = 0; i < ARRAY_SIZE(rm_lend_prefs); i++) {
+			pref = BIT(rm_lend_prefs[i]);
+			if (!(lm_cfg->features & pref))
+				continue;
+
+			*exist |= pref;
+
+			for (j = 0; j < ARRAY_SIZE(rsvps); j++) {
+				if (!rsvps[j])
+					continue;
+
+				if (_sde_rm_enc_is_built_in(rm, rsvps[j]->enc_id))
+					*owned |= pref;
+				else
+					*borrowed |= pref;
+			}
+		}
+	}
+}
+
+/*
+ * LMs preferred by a built-in display may be lent to other displays while
+ * that display is off and another built-in display is on, which is the case
+ * when only one of the built-in displays is in use. When all built-in
+ * displays are off, the device is likely suspended and they will come back
+ * together, so nothing is lent. Call with rm_lock held.
+ */
+static u32 _sde_rm_get_lend_candidates(struct sde_rm *rm)
+{
+	u32 exist, owned, borrowed;
+
+	_sde_rm_get_pref_state(rm, &exist, &owned, &borrowed);
+
+	/* owners that got their LMs back don't need reclaiming anymore */
+	rm->reclaim_prefs &= exist & ~owned;
+	if (!owned) {
+		rm->reclaim_prefs = 0;
+		return 0;
+	}
+
+	return exist & ~owned & ~rm->reclaim_prefs;
+}
+
+static void _sde_rm_lend_notify(struct sde_rm *rm)
+{
+	if (rm->lend_cb)
+		rm->lend_cb(rm->lend_cb_data);
+}
+
+static void _sde_rm_lend_work(struct work_struct *work)
+{
+	struct sde_rm *rm = container_of(to_delayed_work(work),
+			struct sde_rm, lend_work);
+	bool changed;
+	u32 cand;
+
+	mutex_lock(&rm->rm_lock);
+	cand = _sde_rm_get_lend_candidates(rm);
+	changed = cand != rm->lend_prefs;
+	rm->lend_prefs = cand;
+	mutex_unlock(&rm->rm_lock);
+
+	if (changed) {
+		SDE_DEBUG("lending LMs with prefs 0x%x\n", cand);
+		SDE_EVT32(cand);
+		_sde_rm_lend_notify(rm);
+	}
+}
+
+static void _sde_rm_lend_notify_work(struct work_struct *work)
+{
+	struct sde_rm *rm = container_of(work, struct sde_rm,
+			lend_notify_work);
+
+	_sde_rm_lend_notify(rm);
+}
+
+/*
+ * Re-evaluate lending after reservations changed. Lending stops right away
+ * once an owner takes its LMs back, but starts only after the built-in
+ * displays settle, so that a suspend/resume or a display power cycle won't
+ * make other displays grab the LMs. Call with rm_lock held.
+ */
+static void _sde_rm_update_lending(struct sde_rm *rm)
+{
+	u32 cand = _sde_rm_get_lend_candidates(rm);
+	u32 lost = rm->lend_prefs & ~cand;
+
+	if (lost) {
+		rm->lend_prefs &= ~lost;
+		SDE_DEBUG("stopped lending LMs with prefs 0x%x\n", lost);
+		SDE_EVT32(lost, rm->lend_prefs);
+		queue_work(system_wq, &rm->lend_notify_work);
+	}
+
+	if (cand & ~rm->lend_prefs)
+		mod_delayed_work(system_wq, &rm->lend_work,
+				msecs_to_jiffies(RM_LEND_DELAY_MS));
+	else
+		cancel_delayed_work(&rm->lend_work);
+}
+
+/*
+ * A built-in display failed to reserve its LMs while another display holds
+ * some it lent. Stop lending those so the borrower can be re-probed with the
+ * LMs it really has, and let the owner get them back on its next attempt.
+ * Call with rm_lock held.
+ */
+static void _sde_rm_reclaim_lent(struct sde_rm *rm)
+{
+	u32 exist, owned, borrowed;
+
+	_sde_rm_get_pref_state(rm, &exist, &owned, &borrowed);
+	borrowed &= ~owned;
+	if (!borrowed)
+		return;
+
+	SDE_DEBUG("reclaiming LMs with prefs 0x%x\n", borrowed);
+	SDE_EVT32(borrowed, rm->lend_prefs);
+	rm->reclaim_prefs |= borrowed;
+	rm->lend_prefs &= ~borrowed;
+	cancel_delayed_work(&rm->lend_work);
+	queue_work(system_wq, &rm->lend_notify_work);
+}
+
+void sde_rm_register_lend_cb(struct sde_rm *rm, void (*cb)(void *data),
+		void *data)
+{
+	mutex_lock(&rm->rm_lock);
+	rm->lend_cb = cb;
+	rm->lend_cb_data = data;
+	mutex_unlock(&rm->rm_lock);
+}
+
 static void _sde_rm_inc_resource_info_lm(struct sde_rm *rm,
 	struct msm_resource_caps_info *avail_res,
 	struct sde_rm_hw_blk *blk)
@@ -342,6 +514,7 @@ void sde_rm_get_resource_info(struct sde_rm *rm,
 	const struct sde_lm_cfg *lm_cfg;
 	bool is_built_in, is_pref;
 	u32 lm_pref = (BIT(SDE_DISP_PRIMARY_PREF) | BIT(SDE_DISP_SECONDARY_PREF));
+	u32 lent_pref;
 
 	mutex_lock(&rm->rm_lock);
 
@@ -358,10 +531,19 @@ void sde_rm_get_resource_info(struct sde_rm *rm,
 	else
 		is_built_in = sde_encoder_is_built_in_display(drm_enc);
 
+	/* LMs lent by idle built-in displays count as available for others */
+	lent_pref = is_built_in ? 0 : rm->lend_prefs;
+
 	for (type = 0; type < SDE_HW_BLK_MAX; type++) {
 		list_for_each_entry(blk, &rm->hw_blks[type], list) {
-			/* Add back resources allocated to the given encoder */
-			if (blk->rsvp && drm_enc && blk->rsvp->enc_id == drm_enc->base.id) {
+			/*
+			 * Add back resources allocated to the given encoder,
+			 * except for LMs it borrowed that aren't lent anymore
+			 */
+			if (blk->rsvp && drm_enc && blk->rsvp->enc_id == drm_enc->base.id &&
+					!(type == SDE_HW_BLK_LM && !is_built_in &&
+					(to_sde_hw_mixer(blk->hw)->cap->features &
+					lm_pref & ~lent_pref))) {
 				_sde_rm_inc_resource_info(rm, avail_res, blk);
 				if (type == SDE_HW_BLK_LM)
 					avail_res->num_lm_in_use++;
@@ -373,7 +555,7 @@ void sde_rm_get_resource_info(struct sde_rm *rm,
 			 */
 			if (type == SDE_HW_BLK_LM) {
 				lm_cfg = to_sde_hw_mixer(blk->hw)->cap;
-				is_pref = lm_cfg->features & lm_pref;
+				is_pref = lm_cfg->features & lm_pref & ~lent_pref;
 
 				if (!blk->rsvp && !blk->rsvp_nxt && !is_built_in && is_pref)
 					_sde_rm_dec_resource_info(rm, avail_res, blk);
@@ -705,6 +887,9 @@ int sde_rm_destroy(struct sde_rm *rm)
 		SDE_ERROR("invalid rm\n");
 		return -EINVAL;
 	}
+
+	cancel_delayed_work_sync(&rm->lend_work);
+	cancel_work_sync(&rm->lend_notify_work);
 
 	_deinit_hw_fences(rm);
 
@@ -1063,6 +1248,8 @@ int sde_rm_init(struct sde_rm *rm)
 		INIT_LIST_HEAD(&rm->hw_blks[type]);
 
 	rm->dev = dev;
+	INIT_DELAYED_WORK(&rm->lend_work, _sde_rm_lend_work);
+	INIT_WORK(&rm->lend_notify_work, _sde_rm_lend_notify_work);
 	priv = dev->dev_private;
 	rm->disp_op = priv->disp_op;
 
@@ -1334,6 +1521,21 @@ static bool _sde_rm_check_lm_and_get_connected_blks(
 				 SDE_CONNECTOR_SECONDARY) ? true : false;
 	cac_lb_pref = test_bit(SDE_MIXER_CAC_LB, &lm_cfg->features);
 	cac_primary_pref = test_bit(SDE_MIXER_CAC_PRIMARY, &lm_cfg->features);
+
+	/*
+	 * Built-in display preferences don't apply to LMs lent to others, nor
+	 * to LMs of idle built-in displays when another built-in display
+	 * can't fit in its own
+	 */
+	if (lm_primary_pref || lm_secondary_pref) {
+		u32 relax = _sde_rm_enc_is_built_in(rm, rsvp->enc_id) ?
+				rm->borrow_prefs : rm->lend_prefs;
+
+		if ((relax & BIT(SDE_DISP_PRIMARY_PREF)) && !is_conn_primary)
+			lm_primary_pref = 0;
+		if ((relax & BIT(SDE_DISP_SECONDARY_PREF)) && !is_conn_secondary)
+			lm_secondary_pref = 0;
+	}
 
 	SDE_DEBUG("check lm %d: dspp %d ds %d pp %d features %ld disp type %d\n",
 		 lm_cfg->id, lm_cfg->dspp, lm_cfg->ds, lm_cfg->pingpong,
@@ -3020,6 +3222,7 @@ void sde_rm_release(struct sde_rm *rm, struct drm_encoder *enc, bool nxt)
 	}
 
 end:
+	_sde_rm_update_lending(rm);
 	mutex_unlock(&rm->rm_lock);
 }
 
@@ -3225,6 +3428,33 @@ int sde_rm_reserve(
 	ret = _sde_rm_make_next_rsvp(rm, enc, crtc_state, conn_state,
 			rsvp_nxt, &reqs);
 
+	/*
+	 * A built-in display may be turned on while another display holds its
+	 * LMs, e.g. when switching between built-in displays while DP uses the
+	 * LMs lent by the one that was off. Retry with LMs preferred by built-in
+	 * displays that are off.
+	 */
+	if (ret && sde_encoder_is_built_in_display(enc)) {
+		u32 exist, owned, borrowed;
+
+		_sde_rm_release_rsvp(rm, rsvp_nxt, conn_state->connector);
+		_sde_rm_get_pref_state(rm, &exist, &owned, &borrowed);
+		rsvp_nxt = kzalloc(sizeof(*rsvp_nxt), GFP_KERNEL);
+		if (!rsvp_nxt) {
+			ret = -ENOMEM;
+			goto end;
+		}
+
+		rm->borrow_prefs = exist & ~owned;
+		if (rm->borrow_prefs) {
+			SDE_DEBUG("retrying with prefs 0x%x of idle displays\n",
+					rm->borrow_prefs);
+			ret = _sde_rm_make_next_rsvp(rm, enc, crtc_state,
+					conn_state, rsvp_nxt, &reqs);
+			rm->borrow_prefs = 0;
+		}
+	}
+
 	_sde_rm_print_rsvps(rm, SDE_RM_STAGE_AFTER_RSVPNEXT);
 
 	if (ret) {
@@ -3255,6 +3485,9 @@ commit_rsvp:
 end:
 	kfree(comp_info);
 	_sde_rm_print_rsvps(rm, SDE_RM_STAGE_FINAL);
+	if (ret && sde_encoder_is_built_in_display(enc))
+		_sde_rm_reclaim_lent(rm);
+	_sde_rm_update_lending(rm);
 	mutex_unlock(&rm->rm_lock);
 
 	return ret;
