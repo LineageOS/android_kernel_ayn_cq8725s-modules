@@ -1961,11 +1961,26 @@ static void fts_irq_read_report(struct fts_fts_data *fts_data)
 static irqreturn_t fts_irq_handler(int irq, void *data)
 {
 	struct fts_fts_data *fts_data = data;
+#if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
+	int ret = 0;
+#endif
 
 	if (!fts_data) {
 		pr_err("%s: Invalid fts_data\n", __func__);
 		return IRQ_HANDLED;
 	}
+
+#if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
+	if ((fts_data->suspended) && (fts_data->pm_suspend)) {
+		ret = wait_for_completion_timeout(
+				&fts_data->pm_completion,
+				msecs_to_jiffies(FTS_TIMEOUT_COMERR_PM));
+		if (!ret) {
+			FTS_ERROR("Bus don't resume from pm(deep),timeout,skip irq");
+			return IRQ_HANDLED;
+		}
+	}
+#endif
 
 	if (!mutex_trylock(&fts_data->transition_lock))
 		return IRQ_HANDLED;
@@ -2838,6 +2853,10 @@ static int fts_ts_probe_entry(struct fts_fts_data *fts_data)
 	mutex_init(&fts_data->report_mutex);
 	mutex_init(&fts_data->bus_lock);
 	mutex_init(&fts_data->transition_lock);
+#if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
+	init_completion(&fts_data->pm_completion);
+	fts_data->pm_suspend = false;
+#endif
 
 	/* Init communication interface */
 	ret = fts_bus_init(fts_data);
@@ -3160,6 +3179,33 @@ static int fts_ts_resume(struct fts_fts_data *fts_data)
 	return 0;
 }
 
+#if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
+static int fts_pm_suspend(struct device *dev)
+{
+	struct fts_fts_data *fts_data = dev_get_drvdata(dev);
+
+	FTS_INFO("system enters into pm_suspend");
+	fts_data->pm_suspend = true;
+	reinit_completion(&fts_data->pm_completion);
+	return 0;
+}
+
+static int fts_pm_resume(struct device *dev)
+{
+	struct fts_fts_data *fts_data = dev_get_drvdata(dev);
+
+	FTS_INFO("system resumes from pm_suspend");
+	fts_data->pm_suspend = false;
+	complete(&fts_data->pm_completion);
+	return 0;
+}
+
+static const struct dev_pm_ops fts_dev_pm_ops = {
+	.suspend = fts_pm_suspend,
+	.resume = fts_pm_resume,
+};
+#endif
+
 /*****************************************************************************
 * TP Driver
 *****************************************************************************/
@@ -3445,6 +3491,9 @@ static struct i2c_driver fts_ts_i2c_driver = {
 	.driver = {
 		.name = FTS_DRIVER_NAME,
 		.owner = THIS_MODULE,
+#if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
+		.pm = &fts_dev_pm_ops,
+#endif
 		.of_match_table = of_match_ptr(fts_dt_match),
 	},
 	.id_table = fts_ts_i2c_id,
